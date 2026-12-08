@@ -173,18 +173,49 @@ export const SellProductModal: React.FC<SellProductModalProps> = ({
     stopCamera();
   };
 
-  // Add product images selected from the device gallery or files.
-  const handleProductImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Add product images selected from the device gallery or files (compressed to stay within serverless payload limits).
+  const handleProductImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []).slice(0, Math.max(0, 4 - capturedPhotos.length));
-    files.forEach((file) => {
-      if (!file.type.startsWith('image/')) return;
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const result = reader.result as string;
-        setCapturedPhotos((prev) => prev.length < 4 ? [...prev, result] : prev);
-      };
-      reader.readAsDataURL(file);
-    });
+    for (const file of files) {
+      if (!file.type.startsWith('image/')) continue;
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Failed to read image file'));
+          reader.readAsDataURL(file);
+        });
+
+        const compressed = await new Promise<string>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const maxDim = 1280;
+            let { width, height } = img;
+            if (width > maxDim || height > maxDim) {
+              const scale = Math.min(maxDim / width, maxDim / height);
+              width = Math.round(width * scale);
+              height = Math.round(height * scale);
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(dataUrl);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', 0.82));
+          };
+          img.onerror = () => resolve(dataUrl);
+          img.src = dataUrl;
+        });
+
+        setCapturedPhotos((prev) => (prev.length < 4 ? [...prev, compressed] : prev));
+      } catch {
+        // Ignore unreadable image file
+      }
+    }
     if (productImageInputRef.current) productImageInputRef.current.value = '';
   };
 

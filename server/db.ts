@@ -20,14 +20,33 @@ export function sanitizeNeonUrl(rawUrl?: string): string | undefined {
   return clean;
 }
 
+export function isProductionRuntime(): boolean {
+  return process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
+}
+
 // Helper to get database connection string for runtime queries (pooled or direct)
 export function getDatabaseUrl(): string | undefined {
-  return sanitizeNeonUrl(process.env.DATABASE_URL) || sanitizeNeonUrl(process.env.DIRECT_URL);
+  return (
+    sanitizeNeonUrl(process.env.DATABASE_URL) ||
+    sanitizeNeonUrl(process.env.POSTGRES_URL) ||
+    sanitizeNeonUrl(process.env.POSTGRES_PRISMA_URL) ||
+    sanitizeNeonUrl(process.env.NEON_DATABASE_URL) ||
+    sanitizeNeonUrl(process.env.DIRECT_URL) ||
+    sanitizeNeonUrl(process.env.DATABASE_URL_UNPOOLED) ||
+    sanitizeNeonUrl(process.env.POSTGRES_URL_NON_POOLING)
+  );
 }
 
 // Helper to get direct connection string for DDL migrations (direct preferred over pooled)
 export function getDirectUrl(): string | undefined {
-  return sanitizeNeonUrl(process.env.DIRECT_URL) || sanitizeNeonUrl(process.env.DATABASE_URL);
+  return (
+    sanitizeNeonUrl(process.env.DIRECT_URL) ||
+    sanitizeNeonUrl(process.env.DATABASE_URL_UNPOOLED) ||
+    sanitizeNeonUrl(process.env.POSTGRES_URL_NON_POOLING) ||
+    sanitizeNeonUrl(process.env.DATABASE_URL) ||
+    sanitizeNeonUrl(process.env.POSTGRES_URL) ||
+    sanitizeNeonUrl(process.env.NEON_DATABASE_URL)
+  );
 }
 
 // Check if we have active Neon pool
@@ -399,9 +418,14 @@ export function getPool(forceNew = false): pg.Pool | null {
   return pool;
 }
 
-// Execute query: if Neon is connected, runs directly on Neon PostgreSQL;
-// Otherwise handles queries via memStore and logs status.
+// Execute query: in production or whenever a Neon URL is configured, ALWAYS run against Neon PostgreSQL.
+// Only falls back to in-memory memStore in non-production local preview when DATABASE_URL is absent.
 export async function query(text: string, params: any[] = []): Promise<pg.QueryResult<any>> {
+  const configuredUrl = getDatabaseUrl();
+  if ((configuredUrl || isProductionRuntime()) && !isConnectedToNeon) {
+    await initializeDatabase();
+  }
+
   const currentPool = getPool();
   if (currentPool && isConnectedToNeon) {
     try {
@@ -412,7 +436,13 @@ export async function query(text: string, params: any[] = []): Promise<pg.QueryR
     }
   }
 
-  // Fallback simulator when DATABASE_URL is missing or Neon is temporarily unavailable
+  if (configuredUrl || isProductionRuntime()) {
+    throw new Error(
+      `Neon PostgreSQL database is unavailable: ${lastDbError || 'DATABASE_URL environment variable is not configured.'}`
+    );
+  }
+
+  // Local non-production preview fallback when DATABASE_URL is not configured
   return executeFallbackQuery(text, params);
 }
 
@@ -1161,20 +1191,36 @@ export async function initializeDatabase(
     };
   }
 
-  const migrationUrl = directUrl || dbUrl!;
-  const isLocalMigration = migrationUrl.includes('localhost') || migrationUrl.includes('127.0.0.1');
-  const migrationPool = new Pool({
-    connectionString: migrationUrl,
-    ssl: isLocalMigration ? false : { rejectUnauthorized: false },
-    max: 2,
-    connectionTimeoutMillis: 15000,
-  });
+  const primaryMigrationUrl = directUrl || dbUrl!;
+  const createMigrationPool = (connStr: string) => {
+    const isLocalMigration = connStr.includes('localhost') || connStr.includes('127.0.0.1');
+    return new Pool({
+      connectionString: connStr,
+      ssl: isLocalMigration ? false : { rejectUnauthorized: false },
+      max: 2,
+      connectionTimeoutMillis: 15000,
+    });
+  };
+
+  let migrationPool = createMigrationPool(primaryMigrationUrl);
 
   try {
+    try {
+      const checkRes = await migrationPool.query('SELECT NOW() as current_time, current_database() as db_name, current_user as user_name');
+      console.log(`Connected to Neon PostgreSQL: ${checkRes.rows[0].db_name} at ${checkRes.rows[0].current_time}`);
+    } catch (primaryConnErr: any) {
+      if (dbUrl && primaryMigrationUrl !== dbUrl) {
+        console.warn('Primary direct URL failed, retrying Neon connection via pooled DATABASE_URL:', primaryConnErr?.message);
+        try { await migrationPool.end(); } catch {}
+        migrationPool = createMigrationPool(dbUrl);
+        const fallbackCheck = await migrationPool.query('SELECT NOW() as current_time, current_database() as db_name, current_user as user_name');
+        console.log(`Connected to Neon PostgreSQL (pooled): ${fallbackCheck.rows[0].db_name} at ${fallbackCheck.rows[0].current_time}`);
+      } else {
+        throw primaryConnErr;
+      }
+    }
+
     const currentPool = migrationPool;
-    // Test connection
-    const checkRes = await currentPool.query('SELECT NOW() as current_time, current_database() as db_name, current_user as user_name');
-    console.log(`Connected to Neon PostgreSQL: ${checkRes.rows[0].db_name} at ${checkRes.rows[0].current_time}`);
     isConnectedToNeon = true;
     lastDbError = null;
 
@@ -1206,15 +1252,6 @@ export async function initializeDatabase(
       ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW();
       ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW();
-
-      DO $$
-      BEGIN
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_constraint WHERE conname = 'chk_users_role_valid'
-        ) THEN
-          ALTER TABLE users ADD CONSTRAINT chk_users_role_valid CHECK (role IN ('admin', 'user'));
-        END IF;
-      END $$;
 
       CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 
@@ -1536,6 +1573,15 @@ export async function initializeDatabase(
       UPDATE users
       SET role = 'user'
       WHERE role IS NULL OR role NOT IN ('admin', 'user');
+
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_users_role_valid'
+        ) THEN
+          ALTER TABLE users ADD CONSTRAINT chk_users_role_valid CHECK (role IN ('admin', 'user'));
+        END IF;
+      END $$;
     `);
 
     // Seed order statuses
@@ -1560,7 +1606,7 @@ export async function initializeDatabase(
       }
     }
 
-    // Seed marketplace settings
+    // Seed marketplace settings (only insert missing defaults; preserve existing values)
     const defaultSettings = [
       { key: 'site_name', value: 'Mela Market | መላ ማርኬት', description: 'Platform branding name' },
       { key: 'contact_phone', value: '0904503245', description: 'Customer support hotline' },
@@ -1572,9 +1618,7 @@ export async function initializeDatabase(
 
     for (const s of defaultSettings) {
       const existingSetting = await currentPool.query('SELECT key FROM marketplace_settings WHERE key = $1 LIMIT 1', [s.key]);
-      if (existingSetting.rows.length > 0) {
-        await currentPool.query('UPDATE marketplace_settings SET updated_at = NOW() WHERE key = $1', [s.key]);
-      } else {
+      if (existingSetting.rows.length === 0) {
         await currentPool.query(
           'INSERT INTO marketplace_settings (key, value, description) VALUES ($1, $2, $3)',
           [s.key, s.value, s.description]
@@ -1588,11 +1632,8 @@ export async function initializeDatabase(
     // Seed Super Admin in Neon (only if none exists)
     await seedInitialSuperAdmin(currentPool);
 
-    // Seed realistic products in Neon
-    await seedInitialProducts(currentPool);
-
-    // Refresh and warm up main query pool
-    const mainPool = getPool(true);
+    // Ensure main query pool is ready without tearing down active connections
+    const mainPool = getPool(false);
     if (mainPool && mainPool !== migrationPool) {
       try {
         await mainPool.query('SELECT 1');
@@ -1811,82 +1852,6 @@ export async function getExistingSuperAdminSummary(): Promise<{ id: number; full
     roleName: row.role_name || 'superadmin',
     dbRole: row.db_role || 'admin'
   };
-}
-
-// Seed initial Ethiopian products in Neon
-async function seedInitialProducts(poolInstance: pg.Pool) {
-  const prodCountRes = await poolInstance.query("SELECT COUNT(*) as count FROM products");
-  if (parseInt(prodCountRes.rows[0].count, 10) > 0) {
-    return;
-  }
-
-  const sellerRoleRes = await poolInstance.query("SELECT id FROM roles WHERE name = 'seller'");
-  const sellerRoleId = sellerRoleRes.rows[0]?.id;
-
-  const salt = await bcrypt.genSalt(10);
-  const sellerHash = await bcrypt.hash('SellerPass123!', salt);
-
-  let sellerUserRes = await poolInstance.query(
-    `SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-    ['dawit.seller@melamarket.et']
-  );
-  if (sellerUserRes.rows.length > 0) {
-    await poolInstance.query(`UPDATE users SET full_name = $1 WHERE id = $2`, ['Dawit Tadesse (ዳዊት)', sellerUserRes.rows[0].id]);
-  } else {
-    sellerUserRes = await poolInstance.query(`
-      INSERT INTO users (full_name, email, phone, password_hash, role_id, role, is_active)
-      VALUES ($1, $2, $3, $4, $5, 'user', TRUE)
-      RETURNING id
-    `, ['Dawit Tadesse (ዳዊት)', 'dawit.seller@melamarket.et', '+251912345678', sellerHash, sellerRoleId]);
-  }
-
-  const sellerUserId = sellerUserRes.rows[0].id;
-
-  let sellerRes = await poolInstance.query(
-    `SELECT id FROM sellers WHERE user_id = $1 LIMIT 1`,
-    [sellerUserId]
-  );
-  if (sellerRes.rows.length > 0) {
-    await poolInstance.query(
-      `UPDATE sellers SET store_name = $1 WHERE id = $2`,
-      ['Abyssinia Premium Goods (አቢሲኒያ የንግድ ቤት)', sellerRes.rows[0].id]
-    );
-  } else {
-    sellerRes = await poolInstance.query(`
-      INSERT INTO sellers (user_id, store_name, business_phone, is_verified, rating)
-      VALUES ($1, 'Abyssinia Premium Goods (አቢሲኒያ የንግድ ቤት)', '+251912345678', TRUE, 4.9)
-      RETURNING id
-    `, [sellerUserId]);
-  }
-
-  const sellerId = sellerRes.rows[0].id;
-
-  const catsRes = await poolInstance.query("SELECT id, slug FROM categories");
-  const catMap: Record<string, number> = {};
-  catsRes.rows.forEach((r: any) => { catMap[r.slug] = r.id; });
-
-  for (const p of memStore.products) {
-    const catId = p.category_id;
-    const prodRes = await poolInstance.query(`
-      INSERT INTO products (
-        seller_id, category_id, title, title_amharic, description,
-        price, original_price, condition, stock, region, woreda, city, status, is_featured
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'approved', TRUE)
-      RETURNING id
-    `, [
-      sellerId, catId, p.title, p.title_amharic, p.description,
-      p.price, p.original_price, p.condition, p.stock, p.region, p.woreda, p.city
-    ]);
-
-    const newProdId = prodRes.rows[0].id;
-    await poolInstance.query(`
-      INSERT INTO product_images (product_id, image_url, is_primary)
-      VALUES ($1, $2, TRUE)
-    `, [newProdId, p.image]);
-  }
-
-  console.log('Seeded initial Ethiopian products in Neon PostgreSQL.');
 }
 
 // Database Diagnostics for the Super Admin

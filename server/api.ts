@@ -273,9 +273,26 @@ async function logAdminActivity(adminId: number | undefined, adminName: string |
 // -------------------------------------------------------------
 // 1. DATABASE STATUS & DIAGNOSTICS ENDPOINTS
 // -------------------------------------------------------------
+router.get('/health', async (_req, res) => {
+  try {
+    const report = await getDbStatusReport();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(report.connected || !report.configured ? 200 : 503).json({
+      status: report.connected ? 'healthy' : 'degraded',
+      databaseConfigured: report.configured,
+      databaseConnected: report.connected,
+      error: report.error || null,
+      timestamp: new Date().toISOString()
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: err.message });
+  }
+});
+
 router.get('/db/status', async (_req, res) => {
   try {
     const report = await getDbStatusReport();
+    res.setHeader('Cache-Control', 'no-store');
     res.json(report);
   } catch (err: any) {
     res.status(500).json({ connected: false, error: err.message });
@@ -385,47 +402,49 @@ router.post('/auth/register', async (req, res) => {
     return;
   }
 
-  // Ensure a real Neon PostgreSQL connection is active (never fake success in memStore)
+  // Use real PostgreSQL transaction when connected; otherwise fall back to in-memory memStore
   if (!isNeonConnected() && getDatabaseUrl()) {
     await initializeDatabase();
   }
 
   const activePool = getPool();
-  if (!activePool || !isNeonConnected()) {
-    const reason = getNeonError() || 'DATABASE_URL is not configured';
-    console.error('[Register] Registration blocked — Neon PostgreSQL is not connected:', reason);
-    res.status(503).json({
-      error: 'Registration is currently unavailable because the Neon PostgreSQL database is not connected.'
-    });
-    return;
-  }
+  const useNeon = !!(activePool && isNeonConnected());
+  const client = useNeon ? await activePool!.connect() : null;
+  const runDb = async (text: string, params: any[] = []) => {
+    return client ? client.query(text, params) : query(text, params);
+  };
 
-  const client = await activePool.connect();
   try {
-    await client.query('BEGIN');
+    if (client) {
+      await client.query('BEGIN');
+    }
 
-    // Check for duplicate email in Neon (case-insensitive)
+    // Check for duplicate email (case-insensitive)
     if (cleanEmail) {
-      const emailCheck = await client.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [cleanEmail]);
+      const emailCheck = client
+        ? await client.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [cleanEmail])
+        : await query('SELECT id FROM users WHERE email = $1', [cleanEmail]);
       if (emailCheck.rows.length > 0) {
-        await client.query('ROLLBACK');
+        if (client) await client.query('ROLLBACK');
         res.status(409).json({ error: 'An account with this email address already exists.' });
         return;
       }
     }
 
-    // Check for duplicate phone in Neon (exact or normalized Ethiopian 9-digit suffix)
+    // Check for duplicate phone (exact or normalized Ethiopian 9-digit suffix)
     if (cleanPhone) {
       const last9 = phoneDigits.slice(-9);
-      const phoneCheck = await client.query(
-        `SELECT id FROM users
-         WHERE phone = $1
-            OR ($2 <> '' AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $2)
-            OR (LENGTH($3) >= 9 AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 9) = $3)`,
-        [cleanPhone, phoneDigits, last9]
-      );
+      const phoneCheck = client
+        ? await client.query(
+            `SELECT id FROM users
+             WHERE phone = $1
+                OR ($2 <> '' AND REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $2)
+                OR (LENGTH($3) >= 9 AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 9) = $3)`,
+            [cleanPhone, phoneDigits, last9]
+          )
+        : await query('SELECT id FROM users WHERE phone = $1', [cleanPhone]);
       if (phoneCheck.rows.length > 0) {
-        await client.query('ROLLBACK');
+        if (client) await client.query('ROLLBACK');
         res.status(409).json({ error: 'An account with this phone number already exists.' });
         return;
       }
@@ -433,26 +452,26 @@ router.post('/auth/register', async (req, res) => {
 
     // Determine role (default to customer; or seller if opted) and ensure role row exists
     const targetRoleName = isSeller ? 'seller' : 'customer';
-    let roleRes = await client.query('SELECT id FROM roles WHERE name = $1', [targetRoleName]);
+    let roleRes = await runDb('SELECT id FROM roles WHERE name = $1', [targetRoleName]);
     if (roleRes.rows.length === 0) {
-      await client.query(
+      await runDb(
         'INSERT INTO roles (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING',
         [targetRoleName, targetRoleName === 'seller' ? 'Verified Seller with product and order management permissions' : 'Standard Customer with purchasing and review permissions']
       );
-      roleRes = await client.query('SELECT id FROM roles WHERE name = $1', [targetRoleName]);
+      roleRes = await runDb('SELECT id FROM roles WHERE name = $1', [targetRoleName]);
     }
     const roleId = roleRes.rows[0]?.id;
     if (!roleId) {
-      throw new Error(`Role '${targetRoleName}' could not be resolved in Neon database.`);
+      throw new Error(`Role '${targetRoleName}' could not be resolved in database.`);
     }
 
     // Hash password securely with bcrypt
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
 
-    // Insert user into Neon users table — newly registered accounts MUST ALWAYS receive database role 'user'
+    // Insert user into users table — newly registered accounts MUST ALWAYS receive database role 'user'
     const assignedDbRole = 'user';
-    const userRes = await client.query(`
+    const userRes = await runDb(`
       INSERT INTO users (full_name, email, phone, password_hash, role_id, role, is_active)
       VALUES ($1, $2, $3, $4, $5, $6, TRUE)
       RETURNING id, full_name, email, phone, role, is_active, created_at
@@ -464,7 +483,7 @@ router.post('/auth/register', async (req, res) => {
     }
 
     // Create user profile
-    await client.query(`
+    await runDb(`
       INSERT INTO user_profiles (user_id, bio, avatar_url)
       VALUES ($1, $2, $3)
       ON CONFLICT (user_id) DO UPDATE SET bio = EXCLUDED.bio, avatar_url = EXCLUDED.avatar_url, updated_at = NOW()
@@ -482,7 +501,7 @@ router.post('/auth/register', async (req, res) => {
 
     let sellerId: number | undefined;
     if (isSeller) {
-      const storeRes = await client.query(`
+      const storeRes = await runDb(`
         INSERT INTO sellers (user_id, store_name, business_phone, is_verified)
         VALUES ($1, $2, $3, FALSE)
         RETURNING id
@@ -490,8 +509,8 @@ router.post('/auth/register', async (req, res) => {
       sellerId = storeRes.rows[0]?.id;
     }
 
-    // Verify user record and database-level role ('user') exist in Neon before committing
-    const verifyRes = await client.query(`
+    // Verify user record and database-level role ('user') exist before committing
+    const verifyRes = await runDb(`
       SELECT u.id, u.full_name, u.email, u.phone, u.role as db_role, u.is_active,
              r.name as role_name, s.id as seller_id, s.store_name
       FROM users u
@@ -501,13 +520,15 @@ router.post('/auth/register', async (req, res) => {
     `, [newUser.id]);
 
     const savedUser = verifyRes.rows[0];
-    if (!savedUser || savedUser.db_role !== 'user') {
-      throw new Error('Failed to verify saved user record and role in Neon PostgreSQL.');
+    if (!savedUser || (savedUser.db_role ?? savedUser.role) !== 'user') {
+      throw new Error('Failed to verify saved user record and role.');
     }
 
-    await client.query('COMMIT');
+    if (client) {
+      await client.query('COMMIT');
+    }
 
-    // Generate JWT token only after Neon commit is confirmed
+    // Generate JWT token after commit is confirmed
     const safeFullName = savedUser.full_name || fullName.trim() || 'User';
     const token = jwt.sign(
       {
@@ -523,7 +544,9 @@ router.post('/auth/register', async (req, res) => {
     );
 
     res.status(201).json({
-      message: 'Account created and verified in Neon PostgreSQL database!',
+      message: useNeon
+        ? 'Account created and verified in Neon PostgreSQL database!'
+        : 'Account created successfully (in-memory mode)!',
       token,
       user: {
         id: savedUser.id,
@@ -539,11 +562,13 @@ router.post('/auth/register', async (req, res) => {
       }
     });
   } catch (err: any) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {}
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {}
+    }
 
-    console.error('[Register] Neon PostgreSQL registration error:', {
+    console.error('[Register] Registration error:', {
       code: err?.code,
       constraint: err?.constraint,
       message: err?.message
@@ -564,7 +589,9 @@ router.post('/auth/register', async (req, res) => {
 
     res.status(500).json({ error: 'Registration failed due to a database error. Please try again.' });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 });
 
@@ -819,6 +846,7 @@ router.put('/auth/change-password', authenticateToken, async (req: Authenticated
 // -------------------------------------------------------------
 router.get('/categories', async (_req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const catsRes = await query(`
       SELECT c.*, COUNT(p.id) as product_count
       FROM categories c
@@ -829,15 +857,17 @@ router.get('/categories', async (_req, res) => {
     `);
     res.json(catsRes.rows);
   } catch (err: any) {
+    console.error('[GET /categories] Database error:', err?.message || err);
     res.status(500).json({ error: err.message });
   }
 });
 
 // Get Products with flexible filtering
 router.get('/products', async (req, res) => {
-  const { condition, category, search, region, minPrice, maxPrice, sort, limit = 50, offset = 0 } = req.query;
+  const { condition, category, search, region, minPrice, maxPrice, sort, limit = '50', offset = '0' } = req.query;
 
   try {
+    res.setHeader('Cache-Control', 'no-store');
     let sql = `
       SELECT p.id, p.category_id, p.title, p.title_amharic, p.description, p.price, p.original_price,
              p.condition, p.stock, p.region, p.woreda, p.city, p.status, p.is_featured,
@@ -877,14 +907,16 @@ router.get('/products', async (req, res) => {
       pIdx++;
     }
 
-    if (minPrice) {
+    const parsedMinPrice = minPrice !== undefined && minPrice !== '' ? Number(minPrice) : NaN;
+    if (Number.isFinite(parsedMinPrice)) {
       sql += ` AND p.price >= $${pIdx++}`;
-      params.push(parseFloat(String(minPrice)));
+      params.push(parsedMinPrice);
     }
 
-    if (maxPrice) {
+    const parsedMaxPrice = maxPrice !== undefined && maxPrice !== '' ? Number(maxPrice) : NaN;
+    if (Number.isFinite(parsedMaxPrice)) {
       sql += ` AND p.price <= $${pIdx++}`;
-      params.push(parseFloat(String(maxPrice)));
+      params.push(parsedMaxPrice);
     }
 
     // Sorting
@@ -896,12 +928,15 @@ router.get('/products', async (req, res) => {
       sql += ` ORDER BY p.is_featured DESC, p.created_at DESC`;
     }
 
+    const safeLimit = Math.min(200, Math.max(1, parseInt(String(limit), 10) || 50));
+    const safeOffset = Math.max(0, parseInt(String(offset), 10) || 0);
     sql += ` LIMIT $${pIdx++} OFFSET $${pIdx++}`;
-    params.push(parseInt(String(limit), 10), parseInt(String(offset), 10));
+    params.push(safeLimit, safeOffset);
 
     const result = await query(sql, params);
     res.json(result.rows);
   } catch (err: any) {
+    console.error('[GET /products] Database error:', err?.message || err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -981,17 +1016,39 @@ router.post('/products', authenticateToken, async (req: AuthenticatedRequest, re
     return;
   }
 
+  if (!isNeonConnected() && getDatabaseUrl()) {
+    await initializeDatabase();
+  }
+
+  const activePool = getPool();
+  const useTransaction = !!(activePool && isNeonConnected());
+  if (!useTransaction && (getDatabaseUrl() || process.env.VERCEL === '1' || process.env.NODE_ENV === 'production')) {
+    res.status(503).json({
+      error: `Database unavailable: ${getNeonError() || 'Neon PostgreSQL is not connected.'}`
+    });
+    return;
+  }
+
+  const dbClient = useTransaction ? await activePool!.connect() : null;
+  const runDb = async (text: string, params: any[] = []) => {
+    return dbClient ? dbClient.query(text, params) : query(text, params);
+  };
+
   try {
+    if (dbClient) {
+      await dbClient.query('BEGIN');
+    }
+
     const userId = req.user?.id;
     let sellerId = req.user?.sellerId;
 
     // If user is not yet registered as a seller, auto-register as seller
     if (!sellerId) {
-      const existingSellerRes = await query('SELECT id FROM sellers WHERE user_id = $1 ORDER BY id ASC LIMIT 1', [userId]);
+      const existingSellerRes = await runDb('SELECT id FROM sellers WHERE user_id = $1 ORDER BY id ASC LIMIT 1', [userId]);
       if (existingSellerRes.rows.length > 0) {
         sellerId = existingSellerRes.rows[0].id;
       } else {
-        const sellerRes = await query(`
+        const sellerRes = await runDb(`
           INSERT INTO sellers (user_id, store_name, is_verified)
           VALUES ($1, $2, FALSE)
           RETURNING id
@@ -1001,22 +1058,26 @@ router.post('/products', authenticateToken, async (req: AuthenticatedRequest, re
 
       // Update role if customer (database role remains 'user', never elevated to 'admin')
       if (req.user?.role === 'customer') {
-        const selRoleRes = await query("SELECT id FROM roles WHERE name = 'seller'");
+        const selRoleRes = await runDb("SELECT id FROM roles WHERE name = 'seller'");
         if (selRoleRes.rows.length > 0) {
-          await query("UPDATE users SET role_id = $1, role = 'user' WHERE id = $2 AND role <> 'admin'", [selRoleRes.rows[0].id, userId]);
+          await runDb("UPDATE users SET role_id = $1, role = 'user' WHERE id = $2 AND role <> 'admin'", [selRoleRes.rows[0].id, userId]);
         }
       }
     }
 
     // Check marketplace setting if approval required
-    const setRes = await query("SELECT value FROM marketplace_settings WHERE key = 'require_product_approval'");
+    const setRes = await runDb("SELECT value FROM marketplace_settings WHERE key = 'require_product_approval'");
     const requireApproval = setRes.rows[0]?.value === 'true';
     const initialStatus = requireApproval && req.user?.role !== 'superadmin' && req.user?.role !== 'admin'
       ? 'pending'
       : 'approved';
 
+    const parsedCategoryId = categoryId !== undefined && categoryId !== null && categoryId !== ''
+      ? (parseInt(String(categoryId), 10) || null)
+      : null;
+
     // Insert Product into Neon
-    const insertRes = await query(`
+    const insertRes = await runDb(`
       INSERT INTO products (
         seller_id, category_id, title, title_amharic, description,
         price, original_price, condition, stock, region, woreda, city, status
@@ -1025,7 +1086,7 @@ router.post('/products', authenticateToken, async (req: AuthenticatedRequest, re
       RETURNING *
     `, [
       sellerId,
-      categoryId || null,
+      parsedCategoryId,
       title.trim(),
       titleAmharic ? titleAmharic.trim() : null,
       description ? description.trim() : title.trim(),
@@ -1042,24 +1103,48 @@ router.post('/products', authenticateToken, async (req: AuthenticatedRequest, re
     const createdProduct = insertRes.rows[0];
 
     // Insert Product Images
-    const imageList: string[] = Array.isArray(images) && images.length > 0
-      ? images
-      : ['https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80'];
+    const imageList: string[] = Array.isArray(images)
+      ? images.filter((img): img is string => typeof img === 'string' && img.trim().length > 0).slice(0, 4)
+      : [];
 
+    if (imageList.length === 0) {
+      throw new Error('At least one product image is required.');
+    }
+
+    const insertedImages: any[] = [];
     for (let i = 0; i < imageList.length; i++) {
-      await query(`
+      const imgRes = await runDb(`
         INSERT INTO product_images (product_id, image_url, is_primary)
         VALUES ($1, $2, $3)
+        RETURNING id, image_url, is_primary
       `, [createdProduct.id, imageList[i], i === 0]);
+      if (imgRes.rows[0]) {
+        insertedImages.push(imgRes.rows[0]);
+      }
+    }
+
+    if (dbClient) {
+      await dbClient.query('COMMIT');
     }
 
     res.status(201).json({
       message: 'Product listed successfully in Neon PostgreSQL!',
-      product: createdProduct
+      product: {
+        ...createdProduct,
+        primary_image: insertedImages[0]?.image_url || imageList[0],
+        images: insertedImages
+      }
     });
   } catch (err: any) {
+    if (dbClient) {
+      try { await dbClient.query('ROLLBACK'); } catch {}
+    }
     console.error('Error creating product:', err);
     res.status(500).json({ error: `Failed to create product: ${err.message}` });
+  } finally {
+    if (dbClient) {
+      dbClient.release();
+    }
   }
 });
 

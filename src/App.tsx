@@ -16,6 +16,7 @@ import { MyOrdersModal } from './components/MyOrdersModal.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { Footer } from './components/Footer.tsx';
 import { Category, Order, Product, PaymentReceipt } from './types/index.ts';
+import { safeApiFetch } from './utils/api.ts';
 import { CheckCircle2, Sparkles, RefreshCw, AlertCircle, ShoppingBag, Clock } from 'lucide-react';
 
 function MarketplaceContent() {
@@ -25,6 +26,7 @@ function MarketplaceContent() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Category & search filter state
   const [selectedCategory, setSelectedCategory] = useState('');
@@ -51,6 +53,7 @@ function MarketplaceContent() {
   // Fetch categories and products from Neon PostgreSQL
   const fetchData = async () => {
     setIsLoading(true);
+    setLoadError(null);
     try {
       let prodUrl = '/api/products';
       const params = new URLSearchParams();
@@ -62,18 +65,23 @@ function MarketplaceContent() {
       }
 
       const [catsRes, prodsRes] = await Promise.all([
-        fetch('/api/categories'),
-        fetch(prodUrl)
+        safeApiFetch<Category[]>('/api/categories'),
+        safeApiFetch<Product[]>(prodUrl)
       ]);
 
-      if (catsRes.ok) {
-        setCategories(await catsRes.json());
+      if (catsRes.ok && Array.isArray(catsRes.data)) {
+        setCategories(catsRes.data);
       }
-      if (prodsRes.ok) {
-        setProducts(await prodsRes.json());
+      if (prodsRes.ok && Array.isArray(prodsRes.data)) {
+        setProducts(prodsRes.data);
+      } else {
+        setLoadError(
+          prodsRes.error || 'Could not load products from the marketplace database.'
+        );
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Could not load marketplace data:', err);
+      setLoadError(err?.message || 'Could not load marketplace data.');
     } finally {
       setIsLoading(false);
     }
@@ -133,6 +141,24 @@ function MarketplaceContent() {
 
 
       <main className="flex-1">
+        {loadError && !isLoading && (
+          <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4">
+            <div className="bg-white border border-red-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-2.5 text-xs sm:text-sm text-red-700">
+                <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+                <span>{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={fetchData}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors flex-shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>እንደገና ሞክር (Retry)</span>
+              </button>
+            </div>
+          </div>
+        )}
         {/* 1. NEW PRODUCTS SECTION (አዲስ እቃ) — Independent Vertical Section */}
         <div ref={newSectionRef} id="new-products">
           <NewProductsSection
